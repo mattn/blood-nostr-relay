@@ -38,6 +38,7 @@ The relay listens on port 8080. Configuration is done with environment variables
 | `RELAY_NAME` | `blood-nostr-relay` |
 | `RELAY_DESCRIPTION` | `A Nostr relay implemented in Blood` |
 | `RELAY_PUBKEY` / `RELAY_CONTACT` / `RELAY_ICON` | (unset) |
+| `RELAY_COUNTRIES` | `JP` (comma separated) |
 | `RELAY_URL` | (unset; the AUTH `relay` tag is checked against the Host header) |
 
 ## Development
