@@ -11,17 +11,8 @@ pub const MAX_SUBID_LENGTH: u64 = 64
 pub const CREATED_AT_UPPER_LIMIT: i64 = 900i64
 pub const MAX_LOG_MESSAGE: u64 = 1024
 
-pub const INDEX_HTML: str = r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>blood-nostr-relay</title>
-<style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.6}code{background:#eee;padding:.1rem .3rem;border-radius:3px}</style>
-</head><body>
-<h1>blood-nostr-relay</h1>
-<p>A <a href="https://github.com/nostr-protocol/nips">Nostr</a> relay written in
-<a href="https://github.com/anomalyco/blood">Blood</a>.</p>
-<p>Connect a Nostr client to this URL with <code>wss://</code>. The relay information
-document (NIP-11) is served to requests with <code>Accept: application/nostr+json</code>.</p>
-</body></html>
-"#
+/// A file of the web page, read at startup.
+pub struct Asset { path: str, content_type: str, body: Vec<u8> }
 
 pub struct Config {
     port: u16,
@@ -30,6 +21,24 @@ pub struct Config {
     relay_url: str,
     /// The NIP-11 document.
     info: str,
+    assets: Vec<Asset>,
+}
+
+/// The files of the web page in `root`; ones that cannot be read are left out.
+pub fn load_assets(root: str) -> Vec<Asset> needs { std.sys.Fs } {
+    let out: Vec<Asset> = []
+    let files = [
+        ("/", "index.html", "text/html; charset=utf-8"),
+        ("/app.js", "app.js", "text/javascript; charset=utf-8"),
+        ("/logo.png", "logo.png", "image/png"),
+    ]
+    for f in files {
+        match try std.sys.Fs.read(std.path.join(root, f.1)) {
+            Ok(body) => out.push(Asset { path: f.0.clone(), content_type: f.2.clone(), body }),
+            Err(_) => {}
+        }
+    }
+    out
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -37,7 +46,7 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     if v.len() > 0 { v } else { fallback.clone() }
 }
 
-pub fn Config.from_env() -> Config needs { std.sys.Env } {
+pub fn Config.from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
     let info = "{\"name\":${quoted(env_or("RELAY_NAME", "blood-nostr-relay"))}"
     info.push(",\"description\":${quoted(env_or("RELAY_DESCRIPTION", "A Nostr relay implemented in Blood"))}")
     for name in ["pubkey", "contact", "icon"] {
@@ -57,5 +66,6 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } {
         database_url: env_or("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/nostr"),
         relay_url: env_or("RELAY_URL", ""),
         info,
+        assets: load_assets(env_or("WEB_ROOT", "public")),
     }
 }

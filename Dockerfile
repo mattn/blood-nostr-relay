@@ -34,10 +34,12 @@ RUN apt-get update \
  && useradd -r -U relay
 
 COPY --from=build /app/blood-nostr-relay /app/blood-nostr-relay
+COPY public /app/public
 
 USER relay
 WORKDIR /app
-ENV PORT=8080
+ENV PORT=8080 \
+    WEB_ROOT=/app/public
 EXPOSE 8080
 
 # Set DATABASE_URL (postgres://user:pass@host:port/db).
