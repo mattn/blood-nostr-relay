@@ -1,0 +1,47 @@
+namespace relay
+
+/// How far (in seconds) an AUTH event's timestamp may be from now.
+priv const AUTH_WINDOW: i64 = 600i64
+
+/// The host of a URL or Host header, lowercased, without scheme, port or path.
+pub fn host_of(s: str) -> str {
+    let i = if (try s.find("://")) is .Ok(p) { p + 3 } else { 0u64 }
+    let end = i
+    let bracket = i < s.len() && s.byte(i) == 91u8
+    while end < s.len() {
+        let c = s.byte(end)
+        if bracket {
+            end += 1
+            if c == 93u8 { break }
+        } else {
+            if c == 47u8 || c == 63u8 || c == 35u8 || c == 58u8 { break }
+            end += 1
+        }
+    }
+    std.text.ascii_lower_str(s[i..end].clone())
+}
+
+/// A `relay` tag names this relay when its host is the expected one (from
+/// RELAY_URL or the Host header); scheme, port and path are not compared.
+pub fn relay_url_matches(url: str, expected: str) -> bool {
+    let host = host_of(url)
+    host.len() > 0 && host == host_of(expected)
+}
+
+/// NIP-42: check a kind 22242 event against the connection's challenge.
+pub fn check_auth(ev: Event, challenge: str, expected_relay: str, now: i64) needs { C } fails { Reject } {
+    if ev.kind != 22_242i64 { fail Reject { message: "invalid: auth event must be kind 22242" } }
+    if ev.created_at < now - AUTH_WINDOW || ev.created_at > now + AUTH_WINDOW {
+        fail Reject { message: "invalid: auth event created_at is out of range" }
+    }
+    let challenge_ok = false
+    let relay_ok = false
+    for t in ev.tags {
+        if t.len() < 2 { continue }
+        if t[0] == "challenge" && challenge.len() > 0 && t[1] == challenge { challenge_ok = true }
+        if t[0] == "relay" && relay_url_matches(t[1], expected_relay) { relay_ok = true }
+    }
+    if !challenge_ok { fail Reject { message: "invalid: auth challenge does not match" } }
+    if !relay_ok { fail Reject { message: "invalid: auth relay does not match" } }
+    ev.verify()?
+}

@@ -1,0 +1,148 @@
+/// blood-nostr-relay: a Nostr relay in Blood.
+///
+/// One thread runs an epoll loop over every connection. Input is handled as it
+/// arrives (`relay.blood`); output is queued per connection and written as the
+/// sockets take it, so a slow client never holds up the others.
+namespace relay
+
+priv const LISTENER: u64 = 0xffff_ffffu64
+priv const MAX_CONNECTIONS: u64 = 1000
+/// How long a connection may take to send its HTTP request.
+priv const REQUEST_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.WouldBlock }
+
+/// Write what the socket takes.
+priv fn Conn.flush(mut c: Conn, slot: u64, fd: std.os.Fd, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    while c.queued() > 0 {
+        match (try std.sys.Net.send_from(fd, c.tx, c.sent)) {
+            .Ok(n) => c.sent += n
+            .Err(e) => {
+                if would_block(e) { break }
+                c.dead = true
+                return
+            }
+        }
+    }
+    if c.queued() == 0 && c.tx.len() > 0 {
+        c.tx = std.bytes.Bytes.new()
+        c.sent = 0
+    }
+    let blocked = c.queued() > 0
+    if blocked != c.blocked {
+        // While blocked, input waits too.
+        c.blocked = blocked
+        let interest = std.sys.Interest.of(if blocked { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable })
+        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Err(_) { c.dead = true }
+    }
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    // Dual-stack where there is IPv6, else IPv4.
+    match (try std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(port), std.sys.ListenOptions { v6_only: .Some(false) })) {
+        .Ok(fd) => move fd
+        .Err(_) => std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {})?
+    }
+}
+
+priv fn serve(move config: Config) needs { C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let listener = listen(config.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    log("blood-nostr-relay $VERSION listening on :${config.port}")
+
+    let st = State { config, conns: [] }
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer Vec.drain_with<Option<std.os.Fd>>(move fds) { move o => if move o is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let stalled = false
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if stalled { 0u64 } else { 5_000_000_000u64 }))?
+        stalled = false
+        for k in 0..events.len() {
+            let slot = events[k].token.raw
+            if slot == LISTENER { continue }
+            if !(fds[slot] is .Some(_)) { continue }
+            if fds[slot] is .Some(fd) {
+                if st.conns[slot].blocked {
+                    if events[k].hangup || events[k].error { st.conns[slot].dead = true }
+                    st.conns[slot].flush(slot, fd, mut poller)
+                } else {
+                    match (try std.sys.Net.recv_upto(fd, mut st.conns[slot].rx, 65_536)) {
+                        .Ok(n) => if n == 0 { st.conns[slot].dead = true } else { st.process(slot) }
+                        .Err(e) => if !would_block(e) { st.conns[slot].dead = true }
+                    }
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        for slot in 0..st.conns.len() {
+            if !st.conns[slot].used { continue }
+            if fds[slot] is .Some(fd) {
+                if !st.conns[slot].dead && !st.conns[slot].blocked {
+                    if st.conns[slot].queued() > 0 { st.conns[slot].flush(slot, fd, mut poller) }
+                    if st.conns[slot].stalled && !st.conns[slot].blocked && !st.conns[slot].dead {
+                        // Go on with the input that was left; its output is written next turn.
+                        st.process(slot)
+                        stalled = true
+                    }
+                }
+                if st.conns[slot].closing && st.conns[slot].queued() == 0 { st.conns[slot].dead = true }
+                if (!st.conns[slot].open || st.conns[slot].closing) && now - st.conns[slot].since > REQUEST_TIMEOUT_NS { st.conns[slot].dead = true }
+                if st.conns[slot].dead { let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) }
+            }
+            if st.conns[slot].dead {
+                if st.conns[slot].open { log("[${st.conns[slot].ip}] disconnected") }
+                let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+                if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+                st.conns[slot] = Conn.new("", "", 0)
+                st.conns[slot].used = false
+                free.push(slot)
+            }
+        }
+        // Accept last, so that no event above can be about a reused slot.
+        loop {
+            let challenge = std.enc.hex_str(std.sys.Random.bytes(16)?.view_of())
+            let fd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => move fd
+                .Err(_) => break
+            }
+            let slot = free.pop() ?? fds.len_linear()
+            if slot >= MAX_CONNECTIONS || (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                if slot < fds.len_linear() { free.push(slot) }
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            let c = Conn.new(peer_address(fd), challenge, now)
+            if slot == fds.len_linear() {
+                fds.push_linear(.Some(move fd))
+                st.conns.push(move c)
+            } else {
+                let old = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .Some(move fd))
+                if move old is .Some(o) { std.sys.Net.close_quiet(move o) }
+                st.conns[slot] = move c
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, C } {
+        C.init()
+        let config = Config.from_env()
+        try {
+            db_open(config.database_url)?
+            serve(move config)?
+            0
+        } catch {
+            Reject { message } => { std.sys.Stdio.eprintln("cannot use the database: $message"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("fatal: $kind"); 1 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("fatal: no random bytes"); 1 }
+        }
+    }
+}

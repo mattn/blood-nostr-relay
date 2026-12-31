@@ -1,0 +1,93 @@
+namespace relay
+
+pub struct Frame { opcode: u8, fin: bool, payload: Vec<u8>, size: u64 }
+
+pub enum Decoded { Incomplete, Bad, TooBig, Frame(Frame) }
+
+/// One masked client frame from the front of `rx`.
+pub fn decode_frame(rx: [u8], max: u64) -> Decoded {
+    if rx.len() < 2 { return .Incomplete }
+    let b0 = rx[0]
+    let len7 = (rx[1] & 0x7fu8).to_u64()
+    let op = b0 & 0x0fu8
+    if (b0 & 0x70u8) != 0u8 || (rx[1] & 0x80u8) == 0u8 || op > 10u8 || (op > 2u8 && op < 8u8) { return .Bad }
+    // Control frames are short and never fragmented.
+    if op >= 8u8 && ((b0 & 0x80u8) == 0u8 || len7 > 125) { return .Bad }
+    let at = 2u64
+    let n = len7
+    if len7 >= 126 {
+        let width = if len7 == 126 { 2u64 } else { 8u64 }
+        if rx.len() < 2 + width { return .Incomplete }
+        n = 0u64
+        for i in 0..width {
+            if n > max { return .TooBig }
+            n = n * 256 + rx[2 + i].to_u64()
+        }
+        at = 2 + width
+    }
+    if n > max { return .TooBig }
+    if rx.len() < at + 4 + n { return .Incomplete }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { payload.push(rx[at + 4 + i] ^ rx[at + i % 4]) }
+    .Frame(Frame { opcode: op, fin: (b0 & 0x80u8) != 0u8, payload, size: at + 4 + n })
+}
+
+pub fn encode_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    out.push_byte(0x80u8 | opcode)
+    let n = payload.len()
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n <= 0xffffu64 {
+        out.push_byte(126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+}
+
+pub fn accept_key(key: str) -> str {
+    let digest = std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").view_of())
+    let out: [u8; 28] = [0u8; 28]
+    let _ = std.enc.base64_encode_into(digest, std.enc.Base64.Standard, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+/// The value of a request header ("" when absent), by lowercase name.
+pub fn header(head: str, name: str) -> str {
+    let lines = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let .Ok(col) = (try line.find(":")) else { continue }
+        if std.text.eq_ignore_ascii_case(line[0u64..col].trim(), name) {
+            return line[col + 1..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+/// The client's address behind proxies: CF-Connecting-IP, else the first entry
+/// of X-Forwarded-For, else X-Real-IP, else the socket peer.
+pub fn client_ip(head: str, peer: str) -> str {
+    let cf = header(head, "cf-connecting-ip")
+    if cf.len() > 0 { return cf }
+    let first = header(head, "x-forwarded-for").split(",")[0].trim().clone()
+    if first.len() > 0 { return first }
+    let real = header(head, "x-real-ip")
+    if real.len() > 0 { real } else { peer.clone() }
+}
+
+/// At most `limit` bytes of `text` for one log line, without splitting a
+/// character; "..." marks a cut and control characters become spaces.
+pub fn clip_for_log(text: str, limit: u64) -> str {
+    let cut = text.len() > limit
+    let n = if cut { std.text.floor_char_boundary(text, limit) } else { text.len() }
+    let out = std.bytes.Bytes.with_capacity(n + 3)
+    for i in 0..n {
+        let c = text.byte(i)
+        out.push_byte(if c < 32u8 || c == 127u8 { 32u8 } else { c })
+    }
+    if cut { out.push_str("...") }
+    std.bytes.to_str(out.view_of()) ?? ""
+}

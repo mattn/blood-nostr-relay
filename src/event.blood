@@ -1,0 +1,258 @@
+namespace relay
+
+/// A Nostr event (NIP-01).
+pub struct Event {
+    id: str,
+    pubkey: str,
+    created_at: i64,
+    kind: i64,
+    tags: Vec<Vec<str>>,
+    content: str,
+    sig: str,
+}
+
+/// The ways an event id is computed in the wild differ only in which control
+/// characters a string escapes. `Json` always gives valid JSON, so it is the
+/// one used for output.
+@derive(Copy, Eq)
+pub enum Escape {
+    /// NIP-01's text: \b \f \n \r \t escaped, other control characters raw.
+    Nip01,
+    /// JSON.stringify (and the old go-nostr): also \u00XX for the rest.
+    Json,
+    /// Current go-nostr and nak: only \n \r \t.
+    Minimal,
+}
+
+pub fn push_escaped(mut out: std.bytes.Bytes, s: str, mode: Escape) {
+    let digits = "0123456789abcdef"
+    out.push_byte(34u8)
+    let run = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32u8 && c != 34u8 && c != 92u8 { continue }
+        // Two-character escape for c, or 0.
+        let short = match c {
+            34u8 => 34u8
+            92u8 => 92u8
+            10u8 => 110u8
+            13u8 => 114u8
+            9u8 => 116u8
+            8u8 => if mode is .Minimal { 0u8 } else { 98u8 }
+            12u8 => if mode is .Minimal { 0u8 } else { 102u8 }
+            _ => 0u8
+        }
+        if short == 0u8 && mode != Escape.Json { continue }
+        out.push_str_range(s, run, i - run)
+        run = i + 1
+        out.push_byte(92u8)
+        if short != 0u8 {
+            out.push_byte(short)
+        } else {
+            out.push_str("u00")
+            out.push_byte(digits.byte((c >> 4).to_u64()))
+            out.push_byte(digits.byte((c & 15u8).to_u64()))
+        }
+    }
+    out.push_str_range(s, run, s.len() - run)
+    out.push_byte(34u8)
+}
+
+priv fn push_tags(mut out: std.bytes.Bytes, tags: Vec<Vec<str>>, mode: Escape) {
+    out.push_str("[")
+    for i in 0..tags.len() {
+        out.push_str(if i > 0 { ",[" } else { "[" })
+        for j in 0..tags[i].len() {
+            if j > 0 { out.push_str(",") }
+            push_escaped(mut out, tags[i][j], mode)
+        }
+        out.push_str("]")
+    }
+    out.push_str("]")
+}
+
+/// `[0,pubkey,created_at,kind,tags,content]`: the text an event id hashes.
+pub fn Event.commitment(ev: Event, mode: Escape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(ev.content.len() + 256)
+    out.push_str("[0,\"${ev.pubkey}\",${ev.created_at},${ev.kind},")
+    push_tags(mut out, ev.tags, mode)
+    out.push_str(",")
+    push_escaped(mut out, ev.content, mode)
+    out.push_str("]")
+    out
+}
+
+/// The event as stored and sent.
+pub fn Event.to_json(ev: Event) -> str {
+    let out = std.bytes.Bytes.with_capacity(ev.content.len() + 512)
+    out.push_str("{\"id\":\"${ev.id}\",\"pubkey\":\"${ev.pubkey}\",\"created_at\":${ev.created_at},\"kind\":${ev.kind},\"tags\":")
+    push_tags(mut out, ev.tags, .Json)
+    out.push_str(",\"content\":")
+    push_escaped(mut out, ev.content, .Json)
+    out.push_str(",\"sig\":\"${ev.sig}\"}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// A JSON string literal.
+pub fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_escaped(mut out, s, .Json)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn is_lower_hex(s: str, digits: u64) -> bool {
+    if s.len() != digits { return false }
+    for i in 0..digits {
+        let c = s.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn str_field(v: std.json.Value, name: str) -> str fails { Reject } {
+    if v.get_view(name) is .Some(f) {
+        if f.as_str() is .Some(s) { return s }
+    }
+    fail Reject { message: "invalid: missing or malformed $name" }
+}
+
+priv fn hex_field(v: std.json.Value, name: str, digits: u64) -> str fails { Reject } {
+    let s = str_field(v, name)?
+    if !is_lower_hex(s, digits) { fail Reject { message: "invalid: $name must be $digits lowercase hex characters" } }
+    s
+}
+
+priv fn int_field(v: std.json.Value, name: str) -> i64 fails { Reject } {
+    if v.get_view(name) is .Some(f) {
+        if f.as_i64() is .Some(n) { return n }
+    }
+    fail Reject { message: "invalid: $name must be an integer" }
+}
+
+/// Every element of a JSON array of strings, or `None`.
+pub fn string_list(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = Vec.with_capacity<str>(v.len())
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        let .Some(s) = item.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+pub fn Event.from_json(v: std.json.Value) -> Event fails { Reject } {
+    if !v.is_object() { fail Reject { message: "invalid: event must be an object" } }
+    let id = hex_field(v, "id", 64)?
+    let pubkey = hex_field(v, "pubkey", 64)?
+    let sig = hex_field(v, "sig", 128)?
+    let content = str_field(v, "content")?
+    let created_at = int_field(v, "created_at")?
+    let kind = int_field(v, "kind")?
+    if kind < 0i64 || kind > 65_535i64 { fail Reject { message: "invalid: kind out of range" } }
+    let tags: Vec<Vec<str>> = []
+    let .Some(list) = v.get_view("tags") else { fail Reject { message: "invalid: tags must be an array" } }
+    if !list.is_array() { fail Reject { message: "invalid: tags must be an array" } }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { break }
+        let .Some(tag) = string_list(item) else { fail Reject { message: "invalid: tags must be arrays of strings" } }
+        tags.push(tag)
+    }
+    Event { id, pubkey, created_at, kind, tags, content, sig }
+}
+
+priv fn unhex(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() / 2)
+    let _ = try out.push_hex_decoded(s)
+    out
+}
+
+/// The id must be the hash of the commitment (in any of the escape modes) and
+/// the signature must verify against it.
+pub fn Event.verify(ev: Event) needs { C } fails { Reject } {
+    let id = unhex(ev.id)
+    let matches = false
+    for mode in [Escape.Minimal, Escape.Json, Escape.Nip01] {
+        if !matches && std.bytes.eq(std.crypto.sha256(ev.commitment(mode).view_of()), id.view_of()) { matches = true }
+    }
+    if !matches { fail Reject { message: "invalid: event id does not match" } }
+    if C.schnorr_verify(unhex(ev.sig).view_of(), id.view_of(), unhex(ev.pubkey).view_of()) != 1i32 {
+        fail Reject { message: "invalid: signature verification failed" }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Class { Regular, Replaceable, Ephemeral, Addressable }
+
+pub fn classify(kind: i64) -> Class {
+    if kind == 0i64 || kind == 3i64 || (kind >= 10_000i64 && kind < 20_000i64) { return .Replaceable }
+    if kind >= 20_000i64 && kind < 30_000i64 { return .Ephemeral }
+    if kind >= 30_000i64 && kind < 40_000i64 { return .Addressable }
+    .Regular
+}
+
+/// The value of the first tag called `name` ("" for a tag without a value).
+pub fn Event.tag_value(ev: Event, name: str) -> Option<str> {
+    for t in ev.tags {
+        if t.len() > 0 && t[0] == name { return .Some(if t.len() > 1 { t[1].clone() } else { "" }) }
+    }
+    .None
+}
+
+/// The `d` tag of an addressable event; other kinds have none.
+pub fn Event.d_tag(ev: Event) -> Option<str> {
+    if classify(ev.kind) is .Addressable { .Some(ev.tag_value("d") ?? "") } else { .None }
+}
+
+/// NIP-40: the expiration timestamp, if the event has a valid one.
+pub fn Event.expiration(ev: Event) -> Option<i64> {
+    let .Some(v) = ev.tag_value("expiration") else { return .None }
+    let n: Option<i64> = try std.num.parse_i64(v)
+    n
+}
+
+/// PostgreSQL text cannot hold NUL.
+pub fn Event.has_nul(ev: Event) -> bool {
+    if ev.content.contains("\0") { return true }
+    for t in ev.tags {
+        for v in t { if v.contains("\0") { return true } }
+    }
+    false
+}
+
+pub fn is_letter(name: str) -> bool {
+    if name.len() != 1 { return false }
+    let c = name.byte(0)
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+/// Each single-letter tag as "name:value", for the tag index.
+pub fn Event.indexed_tags(ev: Event) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in ev.tags {
+        if t.len() > 1 && is_letter(t[0]) { out.push("${t[0]}:${t[1]}") }
+    }
+    out
+}
+
+/// NIP-59 gift wraps, stored and ephemeral.
+pub fn is_gift_wrap(kind: i64) -> bool { kind == 1059i64 || kind == 21_059i64 }
+
+/// The pubkeys an event is addressed to (its `p` tags).
+pub fn Event.recipients(ev: Event) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in ev.tags {
+        if t.len() > 1 && t[0] == "p" { out.push(t[1].clone()) }
+    }
+    out
+}
+
+/// Gift wraps are only served to a connection authenticated as one of their
+/// recipients; every other event goes to anyone.
+pub fn Event.visible_to(ev: Event, authed: Vec<str>) -> bool {
+    if !is_gift_wrap(ev.kind) { return true }
+    for t in ev.tags {
+        if t.len() > 1 && t[0] == "p" && authed.contains(t[1]) { return true }
+    }
+    false
+}

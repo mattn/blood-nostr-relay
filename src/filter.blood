@@ -1,0 +1,89 @@
+namespace relay
+
+pub struct TagFilter { name: str, values: Vec<str> }
+
+/// A subscription filter (NIP-01). An empty list matches nothing.
+pub struct Filter {
+    ids: Option<Vec<str>> = .None,
+    authors: Option<Vec<str>> = .None,
+    kinds: Option<Vec<i64>> = .None,
+    tags: Vec<TagFilter> = [],
+    since: Option<i64> = .None,
+    until: Option<i64> = .None,
+    limit: Option<i64> = .None,
+}
+
+priv fn hex_list(v: std.json.Value) -> Vec<str> fails { Reject } {
+    let .Some(list) = string_list(v) else { fail Reject { message: "invalid: ids and authors must be arrays of strings" } }
+    for s in list {
+        if !is_lower_hex(s, 64) { fail Reject { message: "invalid: ids and authors must be 64 lowercase hex characters" } }
+    }
+    list
+}
+
+priv fn int_value(v: std.json.Value) -> i64 fails { Reject } {
+    let .Some(n) = v.as_i64() else { fail Reject { message: "invalid: since, until and limit must be integers" } }
+    n
+}
+
+priv fn kind_list(v: std.json.Value) -> Vec<i64> fails { Reject } {
+    if !v.is_array() { fail Reject { message: "invalid: kinds must be an array" } }
+    let out: Vec<i64> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { break }
+        let .Some(n) = item.as_i64() else { fail Reject { message: "invalid: kinds must be integers" } }
+        // No event has a kind outside this range.
+        if n >= 0i64 && n <= 65_535i64 { out.push(n) }
+    }
+    out
+}
+
+/// Read a filter object. Unknown members are ignored.
+pub fn Filter.from_json(v: std.json.Value) -> Filter fails { Reject } {
+    let f = Filter {}
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key == "ids" { f.ids = .Some(hex_list(values[i])?) }
+                else if key == "authors" { f.authors = .Some(hex_list(values[i])?) }
+                else if key == "kinds" { f.kinds = .Some(kind_list(values[i])?) }
+                else if key == "since" { f.since = .Some(int_value(values[i])?) }
+                else if key == "until" { f.until = .Some(int_value(values[i])?) }
+                else if key == "limit" { f.limit = .Some(int_value(values[i])?) }
+                else if key.len() == 2 && key.byte(0) == 35u8 && is_letter(key[1u64..2u64]) {
+                    let .Some(list) = string_list(values[i]) else { fail Reject { message: "invalid: tag filters must be arrays of strings" } }
+                    for s in list {
+                        if s.contains("\0") { fail Reject { message: "invalid: filter must not contain NUL characters" } }
+                    }
+                    f.tags.push(TagFilter { name: key[1u64..2u64].clone(), values: list })
+                }
+            }
+        }
+        _ => fail Reject { message: "invalid: filter must be an object" }
+    }
+    f
+}
+
+/// Whether an event matches (`limit` is not considered).
+pub fn Filter.matches(f: Filter, ev: Event) -> bool {
+    if f.ids is .Some(ids) { if !ids.contains(ev.id) { return false } }
+    if f.authors is .Some(authors) { if !authors.contains(ev.pubkey) { return false } }
+    if f.kinds is .Some(kinds) { if !kinds.contains(ev.kind) { return false } }
+    if f.since is .Some(t) { if ev.created_at < t { return false } }
+    if f.until is .Some(t) { if ev.created_at > t { return false } }
+    for tf in f.tags {
+        let found = false
+        for t in ev.tags {
+            if !found && t.len() > 1 && t[0] == tf.name && tf.values.contains(t[1]) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Whether a filter could match a gift wrap: it names no kinds, or one of theirs.
+pub fn Filter.may_match_gift_wrap(f: Filter) -> bool {
+    if f.kinds is .Some(kinds) { return kinds.contains(1059i64) || kinds.contains(21_059i64) }
+    true
+}

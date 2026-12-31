@@ -1,0 +1,24 @@
+namespace relay
+
+/// The functions of `native.c`.
+pub extern service C {
+    fn init() = "bn_init"
+    fn peer(fd: i32, mut out: [u8]) -> i64 = "bn_peer"
+    fn schnorr_verify(sig: [u8], msg: [u8], pubkey: [u8]) -> i32 = "bn_schnorr_verify"
+    fn db_open(url: [u8]) -> i32 = "bn_db_open"
+    fn db_param(value: [u8]) = "bn_db_param"
+    fn db_param_null() = "bn_db_param_null"
+    fn db_exec(sql: [u8]) -> i64 = "bn_db_exec"
+    fn db_len(row: i64) -> i64 = "bn_db_len"
+    fn db_copy(row: i64, mut out: [u8]) = "bn_db_copy"
+    fn db_clear() = "bn_db_clear"
+}
+
+/// Why a client's request was turned down, with its machine-readable prefix.
+pub struct Reject { message: str }
+
+pub fn peer_address(fd: std.os.Fd) -> str needs { C } {
+    let buf: [u8; 64] = [0u8; 64]
+    let n = C.peer(fd.borrow().raw_fd(), mut buf)
+    std.bytes.to_str(buf[0u64..n.to_u64()]) ?? ""
+}

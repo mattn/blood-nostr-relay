@@ -1,0 +1,61 @@
+namespace relay
+
+pub const VERSION: str = "0.1.0"
+pub const MAX_MESSAGE: u64 = 262_144
+pub const MAX_SUBSCRIPTIONS: u64 = 20
+pub const MAX_FILTERS: u64 = 32
+pub const MAX_LIMIT: i64 = 500i64
+pub const MAX_EVENT_TAGS: u64 = 2000
+pub const MAX_CONTENT_LENGTH: u64 = 102_400
+pub const MAX_SUBID_LENGTH: u64 = 64
+pub const CREATED_AT_UPPER_LIMIT: i64 = 900i64
+pub const MAX_LOG_MESSAGE: u64 = 1024
+
+pub const INDEX_HTML: str = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>blood-nostr-relay</title>
+<style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.6}code{background:#eee;padding:.1rem .3rem;border-radius:3px}</style>
+</head><body>
+<h1>blood-nostr-relay</h1>
+<p>A <a href="https://github.com/nostr-protocol/nips">Nostr</a> relay written in
+<a href="https://github.com/anomalyco/blood">Blood</a>.</p>
+<p>Connect a Nostr client to this URL with <code>wss://</code>. The relay information
+document (NIP-11) is served to requests with <code>Accept: application/nostr+json</code>.</p>
+</body></html>
+"#
+
+pub struct Config {
+    port: u16,
+    database_url: str,
+    /// Expected in AUTH `relay` tags; the Host header is used when empty.
+    relay_url: str,
+    /// The NIP-11 document.
+    info: str,
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.len() > 0 { v } else { fallback.clone() }
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let info = "{\"name\":${quoted(env_or("RELAY_NAME", "blood-nostr-relay"))}"
+    info.push(",\"description\":${quoted(env_or("RELAY_DESCRIPTION", "A Nostr relay implemented in Blood"))}")
+    for name in ["pubkey", "contact", "icon"] {
+        let v = env_or("RELAY_${std.text.ascii_upper_str(name)}", "")
+        if v.len() > 0 { info.push(",\"$name\":${quoted(v)}") }
+    }
+    info.push(",\"software\":\"https://github.com/mattn/blood-nostr-relay\",\"version\":\"$VERSION\"")
+    info.push(",\"supported_nips\":[1,9,11,17,40,42,45,59,70]")
+    info.push(",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subscriptions\":$MAX_SUBSCRIPTIONS")
+    info.push(",\"max_filters\":$MAX_FILTERS,\"max_limit\":$MAX_LIMIT,\"default_limit\":$MAX_LIMIT")
+    info.push(",\"max_subid_length\":$MAX_SUBID_LENGTH,\"max_event_tags\":$MAX_EVENT_TAGS")
+    info.push(",\"max_content_length\":$MAX_CONTENT_LENGTH,\"created_at_upper_limit\":$CREATED_AT_UPPER_LIMIT")
+    info.push(",\"auth_required\":false,\"payment_required\":false,\"restricted_writes\":false}}")
+    let port = std.num.parse_u64(env_or("PORT", "8080")) ?? 8080u64
+    Config {
+        port: if port > 0 && port <= 65_535 { port.to_u16() } else { 8080u16 },
+        database_url: env_or("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/nostr"),
+        relay_url: env_or("RELAY_URL", ""),
+        info,
+    }
+}

@@ -1,0 +1,174 @@
+namespace relay
+
+priv const PK_R: str = "3b5f47a74c9e823671270f4e6470c4aec0e779fe0ba84734faf4fec17960d8e3"
+priv const PK_X: str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+// Real events signed by nak: a NIP-42 AUTH event (challenge 0123456789abcdef,
+// created_at 1700000000) and a gift wrap to its own author's pubkey.
+priv const EV_AUTH: str = r#"{"kind":22242,"id":"a5d6af0a041a1e2ab1e27f67df35de6c6d220e29fe942b5bddaa8309c686fe24","pubkey":"3b5f47a74c9e823671270f4e6470c4aec0e779fe0ba84734faf4fec17960d8e3","created_at":1700000000,"tags":[["relay","wss://Relay.Example.com/"],["challenge","0123456789abcdef"]],"content":"","sig":"efa414672e40c10a6d8a8fd05fa2724fd61a9e2b0127a112bdcc1786260e93bed01199d820f978cb16f80eac573221f39e1a8631da6f13b3136607998d2fce8f"}"#
+priv const EV_WRAP: str = r#"{"kind":1059,"id":"276b2be45cf4efe9195b7a8c40fcf15767cd5f603bf771c8c15d25ac7b9522ab","pubkey":"3b5f47a74c9e823671270f4e6470c4aec0e779fe0ba84734faf4fec17960d8e3","created_at":1700000000,"tags":[["p","3b5f47a74c9e823671270f4e6470c4aec0e779fe0ba84734faf4fec17960d8e3"]],"content":"x","sig":"7e2a0c07bdc709a467a94e0b505221a8377a2bc6817b8cadf5e0bde0b250b4746d2f5a10839174db1948f117f34aee54a9402d3411a4545940ce0e32926c39ba"}"#
+
+priv fn parse(text: str) -> Event fails { Reject, std.json.Bad } { Event.from_json(std.json.Value.parse(text)?)? }
+
+priv fn filter(text: str) -> Filter fails { Reject, std.json.Bad } { Filter.from_json(std.json.Value.parse(text)?)? }
+
+priv fn why(text: str) -> str {
+    try { let _ = parse(text)?; "" } catch {
+        Reject { message } => message
+        std.json.Bad { .. } => "not JSON"
+    }
+}
+
+priv fn sample() -> Event {
+    Event { id: "", pubkey: PK_X, created_at: 1_700_000_000i64, kind: 1i64, tags: [["t", "blood"], ["d", "x"], ["long", "y"], ["e"]], content: "hello", sig: "" }
+}
+
+test "real events verify and altered ones do not" {
+    provide { C } {
+        let ev = parse(EV_WRAP)?
+        ev.verify()?
+        assert parse(ev.to_json())?.to_json() == ev.to_json()
+        let changed = parse(EV_WRAP.replace("\"content\":\"x\"", "\"content\":\"y\""))?
+        assert (try changed.verify()) is .Err(Reject { message: "invalid: event id does not match" })
+        let forged = parse(EV_WRAP.replace("7e2a0c07", "7e2a0c08"))?
+        assert (try forged.verify()) is .Err(Reject { message: "invalid: signature verification failed" })
+    }
+}
+
+test "BIP-340 vector 0" {
+    let msg: [u8; 32] = [0u8; 32]
+    let sig = unhex("e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0")
+    let pk = unhex("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+    provide { C } {
+        assert C.schnorr_verify(sig.view_of(), msg, pk.view_of()) == 1i32
+        msg[31] = 1u8
+        assert C.schnorr_verify(sig.view_of(), msg, pk.view_of()) == 0i32
+        assert C.schnorr_verify(msg, msg, pk.view_of()) == 0i32
+    }
+}
+
+test "malformed events are refused" {
+    assert why(EV_AUTH) == ""
+    assert why("[]") == "invalid: event must be an object"
+    assert why("{}") == "invalid: missing or malformed id"
+    assert why(EV_AUTH.replace("a5d6af0a", "A5d6af0a")) == "invalid: id must be 64 lowercase hex characters"
+    assert why(EV_AUTH.replace("efa41467", "")) == "invalid: sig must be 128 lowercase hex characters"
+    assert why(EV_AUTH.replace("22242", "65536")) == "invalid: kind out of range"
+    assert why(EV_AUTH.replace("22242", "1.5")) == "invalid: kind must be an integer"
+    assert why(EV_AUTH.replace("1700000000", "\"1\"")) == "invalid: created_at must be an integer"
+    assert why(EV_AUTH.replace("\"0123456789abcdef\"", "1")) == "invalid: tags must be arrays of strings"
+}
+
+test "escaping" {
+    let push = "a\u{1}b\nc\u{8}\"\\"
+    let out = std.bytes.Bytes.new()
+    push_escaped(mut out, push, .Nip01)
+    assert (out.to_str() ?? "") == "\"a\u{1}b\\nc\\b\\\"\\\\\""
+    out.clear()
+    push_escaped(mut out, push, .Json)
+    assert (out.to_str() ?? "") == "\"a\\u0001b\\nc\\b\\\"\\\\\""
+    out.clear()
+    push_escaped(mut out, push, .Minimal)
+    assert (out.to_str() ?? "") == "\"a\u{1}b\\nc\u{8}\\\"\\\\\""
+}
+
+test "commitment" {
+    assert (sample().commitment(.Json).to_str() ?? "") == "[0,\"$PK_X\",1700000000,1,[[\"t\",\"blood\"],[\"d\",\"x\"],[\"long\",\"y\"],[\"e\"]],\"hello\"]"
+}
+
+test "kinds and tags" {
+    assert classify(1i64) is .Regular && classify(0i64) is .Replaceable && classify(10_002i64) is .Replaceable
+    assert classify(20_001i64) is .Ephemeral && classify(30_023i64) is .Addressable && classify(40_000i64) is .Regular
+    let ev = sample()
+    assert ev.d_tag() is .None
+    ev.kind = 30_023i64
+    assert (ev.d_tag() ?? "-") == "x"
+    assert ev.indexed_tags() == ["t:blood", "d:x"]
+    assert ev.expiration() is .None
+    ev.tags.push(["expiration", "1700000100"])
+    assert (ev.expiration() ?? 0i64) == 1_700_000_100i64
+    assert !ev.has_nul()
+    ev.tags.push(["t", "a\0b"])
+    assert ev.has_nul()
+}
+
+test "filters" {
+    let ev = sample()
+    assert filter(r##"{"kinds":[1,7],"#t":["blood"],"since":1600000000}"##)?.matches(ev)
+    assert filter("{}")?.matches(ev)
+    assert !filter(r##"{"kinds":[1],"#t":["rust"]}"##)?.matches(ev)
+    assert !filter(r##"{"kinds":[]}"##)?.matches(ev)
+    assert !filter(r##"{"until":1699999999}"##)?.matches(ev)
+    assert !filter(r##"{"since":1700000001}"##)?.matches(ev)
+    assert filter("{\"authors\":[\"$PK_X\"],\"since\":1700000000,\"until\":1700000000}")?.matches(ev)
+    for bad in [r##"{"authors":["abc"]}"##, r##"{"kinds":["1"]}"##, r##"{"limit":"5"}"##, r##"{"#t":"x"}"##, r##"{"#t":["a\u0000b"]}"##, "[]"] {
+        let f: Option<Filter> = try filter(bad)
+        assert f is .None
+    }
+}
+
+test "gift wraps (NIP-59)" {
+    let wrap = parse(EV_WRAP)?
+    assert is_gift_wrap(1059i64) && is_gift_wrap(21_059i64) && !is_gift_wrap(1i64)
+    assert !wrap.visible_to([]) && !wrap.visible_to([PK_X]) && wrap.visible_to([PK_X, PK_R])
+    assert sample().visible_to([])
+    assert filter("{}")?.may_match_gift_wrap() && filter(r##"{"kinds":[1,21059]}"##)?.may_match_gift_wrap()
+    assert !filter(r##"{"kinds":[1]}"##)?.may_match_gift_wrap()
+}
+
+priv fn auth_error(ev: Event, challenge: str, relay: str, now: i64) -> str needs { C } {
+    try { check_auth(ev, challenge, relay, now)?; "" } catch { Reject { message } => message }
+}
+
+test "authentication (NIP-42)" {
+    assert relay_url_matches("wss://relay.example.com", "RELAY.example.com:443")
+    assert relay_url_matches("ws://relay.example.com:8080/x?y", "wss://relay.example.com/")
+    assert !relay_url_matches("wss://relay.example.org", "relay.example.com") && !relay_url_matches("wss://", "")
+    assert relay_url_matches("ws://[::1]:7777", "[::1]:7777") && !relay_url_matches("ws://[::2]", "[::1]")
+    provide { C } {
+        let ev = parse(EV_AUTH)?
+        let host = "relay.example.com"
+        assert auth_error(ev, "0123456789abcdef", host, 1_700_000_300i64) == ""
+        assert auth_error(ev, "0123456789abcdee", host, 1_700_000_000i64) != ""
+        assert auth_error(ev, "", host, 1_700_000_000i64) != ""
+        assert auth_error(ev, "0123456789abcdef", "other.example.com", 1_700_000_000i64) != ""
+        assert auth_error(ev, "0123456789abcdef", host, 1_700_000_601i64) != ""
+        assert auth_error(ev, "0123456789abcdef", host, 1_699_999_399i64) != ""
+        assert auth_error(parse(EV_WRAP)?, "0123456789abcdef", host, 1_700_000_000i64) != ""
+    }
+}
+
+test "WebSocket (RFC 6455)" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let rx: [u8; 11] = [0x81u8, 0x85u8, 0x37u8, 0xfau8, 0x21u8, 0x3du8, 0x7fu8, 0x9fu8, 0x4du8, 0x51u8, 0x58u8]
+    let .Frame(f) = decode_frame(rx, 100) else { assert false; return }
+    assert f.fin && f.opcode == 1u8 && f.size == 11 && (std.text.from_utf8(f.payload) ?? "") == "Hello"
+    for n in 0..11u64 { assert decode_frame(rx[0u64..n], 100) is .Incomplete }
+    assert decode_frame(rx, 4) is .TooBig
+    let long: [u8; 10] = [0x81u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    assert decode_frame(long, 100) is .TooBig
+    let unmasked: [u8; 3] = [0x81u8, 1u8, 65u8]
+    assert decode_frame(unmasked, 100) is .Bad
+    let split_ping: [u8; 6] = [0x09u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_frame(split_ping, 100) is .Bad
+}
+
+test "client address" {
+    let peer = "10.0.0.9"
+    assert client_ip("GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.7, 10.0.0.1\r\nCF-Connecting-IP: 2001:db8::1", peer) == "2001:db8::1"
+    assert client_ip("GET / HTTP/1.1\r\nx-forwarded-for:  203.0.113.7 , 10.0.0.1\r\nX-Real-IP: 198.51.100.2", peer) == "203.0.113.7"
+    assert client_ip("GET / HTTP/1.1\r\nX-Real-IP: 198.51.100.2", peer) == "198.51.100.2"
+    assert client_ip("GET / HTTP/1.1\r\nHost: x", peer) == peer
+}
+
+test "log lines" {
+    assert clip_for_log("abc", 1024) == "abc"
+    assert clip_for_log("abcdef", 4) == "abcd..."
+    assert clip_for_log("abあc", 3) == "ab..."
+    assert clip_for_log("a\nb", 9) == "a b"
+}
+
+test "PostgreSQL array literals" {
+    assert text_array([]) == "{}"
+    assert text_array(["a", "b\"c\\d,}"]) == "{\"a\",\"b\\\"c\\\\d,}\"}"
+}

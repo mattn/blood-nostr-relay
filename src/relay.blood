@@ -1,0 +1,328 @@
+namespace relay
+
+// Connection state and the handling of what clients send. Nothing here touches
+// a socket: output is queued in `Conn.tx` and `main.blood` writes it.
+
+priv const MAX_HTTP_HEADER: u64 = 16_384
+/// No more input is handled while this much output waits.
+priv const MAX_UNSENT: u64 = 1_048_576
+priv const MAX_AUTHED: u64 = 8
+/// A client that lets this much output pile up is disconnected.
+priv const MAX_QUEUED: u64 = 33_554_432
+
+pub struct Subscription { id: str, filters: Vec<Filter> }
+
+pub struct Conn {
+    ip: str,
+    challenge: str,
+    /// Monotonic time the connection was accepted at, in nanoseconds.
+    since: u64,
+    host: str = "",
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    /// How much of `tx` has been written.
+    sent: u64 = 0,
+    /// The fragmented message being assembled.
+    partial: std.bytes.Bytes,
+    fragmented: bool = false,
+    /// Past the HTTP upgrade.
+    open: bool = false,
+    /// Close once `tx` is written.
+    closing: bool = false,
+    /// Close now.
+    dead: bool = false,
+    used: bool = true,
+    /// Input was left unhandled because too much output is queued.
+    stalled: bool = false,
+    /// Waiting for the socket to take more output.
+    blocked: bool = false,
+    /// Pubkeys authenticated with NIP-42.
+    authed: Vec<str> = [],
+    subs: Vec<Subscription> = [],
+}
+
+pub fn Conn.new(ip: str, challenge: str, since: u64) -> Conn {
+    Conn { ip: ip.clone(), challenge: challenge.clone(), since, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), partial: std.bytes.Bytes.new() }
+}
+
+pub struct State { config: Config, conns: Vec<Conn> }
+
+pub fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000i64 }
+
+pub fn log(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+// ---- output ----
+
+pub fn Conn.queued(c: Conn) -> u64 { c.tx.len() - c.sent }
+
+pub fn Conn.send(mut c: Conn, text: str) {
+    if c.dead || c.closing { return }
+    if c.queued() > MAX_QUEUED {
+        c.dead = true
+        return
+    }
+    encode_frame(mut c.tx, 1u8, std.bytes.of_str(text).view_of())
+}
+
+/// Send a message that turns the client down, and log it.
+priv fn Conn.refuse(mut c: Conn, text: str) needs { std.sys.Stdio } {
+    log("[${c.ip}] Sent: $text")
+    c.send(text)
+}
+
+priv fn Conn.notice(mut c: Conn, message: str) needs { std.sys.Stdio } { c.refuse("[\"NOTICE\",${quoted(message)}]") }
+
+priv fn Conn.closed(mut c: Conn, id: str, message: str) needs { std.sys.Stdio } {
+    c.subs.retain { s => s.id != id }
+    c.refuse("[\"CLOSED\",${quoted(id)},${quoted(message)}]")
+}
+
+priv fn Conn.ok(mut c: Conn, id: str, accepted: bool, message: str) needs { std.sys.Stdio } {
+    let text = "[\"OK\",${quoted(id)},$accepted,${quoted(message)}]"
+    if accepted { c.send(text) } else { c.refuse(text) }
+}
+
+/// Deliver an accepted event to every live subscription that matches it.
+priv fn State.broadcast(mut st: State, ev: Event, raw: str) {
+    for i in 0..st.conns.len() {
+        if !st.conns[i].open || st.conns[i].dead || !ev.visible_to(st.conns[i].authed) { continue }
+        let ids: Vec<str> = []
+        for s in st.conns[i].subs {
+            let hit = false
+            for f in s.filters { if !hit && f.matches(ev) { hit = true } }
+            if hit { ids.push(s.id.clone()) }
+        }
+        for id in ids { st.conns[i].send("[\"EVENT\",${quoted(id)},$raw]") }
+    }
+}
+
+// ---- Nostr messages ----
+
+/// Decide on an event: the text of the `OK` that accepts it, or a failure.
+priv fn State.accept_event(mut st: State, ci: u64, ev: Event) -> str needs { C, std.sys.Clock } fails { Reject } {
+    let now = unix_now()
+    if ev.tags.len() > MAX_EVENT_TAGS { fail Reject { message: "invalid: too many tags" } }
+    if ev.content.len() > MAX_CONTENT_LENGTH { fail Reject { message: "invalid: content too long" } }
+    if ev.created_at > now + CREATED_AT_UPPER_LIMIT { fail Reject { message: "invalid: created_at is too far in the future" } }
+    ev.verify()?
+    if ev.expiration() is .Some(t) { if t <= now { fail Reject { message: "invalid: event has expired" } } }
+    // NIP-70: only the author, authenticated with NIP-42, may publish it.
+    if ev.tag_value("-").is_some() && !st.conns[ci].authed.contains(ev.pubkey) {
+        fail Reject { message: "auth-required: this event may only be published by its author" }
+    }
+    let raw = ev.to_json()
+    if classify(ev.kind) != Class.Ephemeral {
+        if ev.has_nul() { fail Reject { message: "invalid: event must not contain NUL characters" } }
+        match db_save(ev, raw)? {
+            .Stored => ()
+            .Duplicate => return "duplicate: already have this event"
+            .HaveNewer => fail Reject { message: "duplicate: have a newer event" }
+            .Deleted => fail Reject { message: "blocked: event was deleted by its author" }
+        }
+    }
+    st.broadcast(ev, raw)
+    ""
+}
+
+priv fn State.handle_event(mut st: State, ci: u64, v: std.json.Value) needs { C, std.sys.Clock, std.sys.Stdio } {
+    let id = if v.get_view("id") is .Some(f) { f.as_str() ?? "" } else { "" }
+    let result = try {
+        let ev = Event.from_json(v)?
+        st.accept_event(ci, ev)?
+    }
+    match result {
+        .Ok(message) => st.conns[ci].ok(id, true, message)
+        .Err(e) => st.conns[ci].ok(id, false, e.message)
+    }
+}
+
+/// NIP-42: an AUTH event adds its pubkey to the connection's.
+priv fn State.handle_auth(mut st: State, ci: u64, v: std.json.Value) needs { C, std.sys.Clock, std.sys.Stdio } {
+    let id = if v.get_view("id") is .Some(f) { f.as_str() ?? "" } else { "" }
+    let result = try {
+        let ev = Event.from_json(v)?
+        let expected = if st.config.relay_url.len() > 0 { st.config.relay_url.clone() } else { st.conns[ci].host.clone() }
+        check_auth(ev, st.conns[ci].challenge, expected, unix_now())?
+        ev.pubkey.clone()
+    }
+    match result {
+        .Ok(pubkey) => {
+            if !st.conns[ci].authed.contains(pubkey) {
+                // Full: forget the oldest.
+                if st.conns[ci].authed.len() >= MAX_AUTHED { let _ = try st.conns[ci].authed.remove(0) }
+                st.conns[ci].authed.push(pubkey)
+            }
+            st.conns[ci].ok(id, true, "")
+        }
+        .Err(e) => st.conns[ci].ok(id, false, e.message)
+    }
+}
+
+/// The filters of a REQ or COUNT (elements 2 and on).
+priv fn filters_of(msg: std.json.Value) -> Vec<Filter> fails { Reject } {
+    if msg.len() < 3 { fail Reject { message: "error: at least one filter is required" } }
+    if msg.len() - 2 > MAX_FILTERS { fail Reject { message: "error: too many filters" } }
+    let out: Vec<Filter> = []
+    for i in 2..msg.len() {
+        if msg.at_view(i) is .Some(v) { out.push(Filter.from_json(v)?) }
+    }
+    out
+}
+
+priv fn Conn.handle_req(mut c: Conn, id: str, msg: std.json.Value) needs { C, std.sys.Clock } fails { Reject } {
+    let others = 0u64
+    for s in c.subs { if s.id != id { others += 1 } }
+    if others >= MAX_SUBSCRIPTIONS { fail Reject { message: "error: too many subscriptions" } }
+    let filters = filters_of(msg)?
+    let now = unix_now()
+    let label = quoted(id)
+    let seen = Set.new<str>()
+    for f in filters {
+        let limit = std.num.clamp<i64>(f.limit ?? MAX_LIMIT, 0i64, MAX_LIMIT)
+        if limit == 0i64 { continue }
+        for raw in db_query(f, now, limit, c.authed)? {
+            // Stored events start with {"id":"<64 hex>".
+            if raw.len() < 71 || !seen.insert(raw[7u64..71u64].clone()) { continue }
+            c.send("[\"EVENT\",$label,$raw]")
+        }
+        if c.dead { return }
+    }
+    c.send("[\"EOSE\",$label]")
+    c.subs.retain { s => s.id != id }
+    c.subs.push(Subscription { id: id.clone(), filters })
+}
+
+priv fn Conn.handle_count(mut c: Conn, id: str, msg: std.json.Value) needs { C, std.sys.Clock } fails { Reject } {
+    let n = db_count(filters_of(msg)?, unix_now(), c.authed)?
+    c.send("[\"COUNT\",${quoted(id)},{\"count\":$n}]")
+}
+
+pub fn State.handle_message(mut st: State, ci: u64, text: str) needs { C, std.sys.Clock, std.sys.Stdio } {
+    log("[${st.conns[ci].ip}] Received: ${clip_for_log(text, MAX_LOG_MESSAGE)}")
+    // Events nest four deep; the limit bounds the parser's recursion.
+    let msg = std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 16) catch { std.json.Bad { .. } => std.json.Value.Null }
+    if !msg.is_array() || msg.len() == 0 {
+        st.conns[ci].notice("error: invalid message, expected a JSON array")
+        return
+    }
+    let cmd = if msg.at_view(0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    if (cmd == "EVENT" || cmd == "AUTH") && msg.len() == 2 {
+        if msg.at_view(1) is .Some(v) {
+            if cmd == "EVENT" { st.handle_event(ci, v) } else { st.handle_auth(ci, v) }
+        }
+        return
+    }
+    if !(cmd == "REQ" || cmd == "COUNT" || cmd == "CLOSE") || msg.len() < 2 {
+        st.conns[ci].notice("error: unknown or malformed command: ${clip_for_log(cmd, 32)}")
+        return
+    }
+    let id = if msg.at_view(1) is .Some(v) { v.as_str() } else { Option<str>.None }
+    let .Some(id) = id else {
+        st.conns[ci].notice("error: subscription id must be a string")
+        return
+    }
+    if id.len() == 0 || id.len() > MAX_SUBID_LENGTH {
+        st.conns[ci].closed(id, "error: invalid subscription id")
+        return
+    }
+    if cmd == "CLOSE" {
+        st.conns[ci].subs.retain { s => s.id != id }
+        return
+    }
+    let result = try { if cmd == "REQ" { st.conns[ci].handle_req(id, msg)? } else { st.conns[ci].handle_count(id, msg)? } }
+    if result is .Err(e) { st.conns[ci].closed(id, e.message) }
+}
+
+// ---- HTTP and WebSocket ----
+
+/// Answer a complete request head.
+priv fn State.handle_http(mut st: State, ci: u64, head: str) needs { std.sys.Stdio } {
+    let key = header(head, "sec-websocket-key")
+    if key.len() > 0 && std.text.ascii_lower_str(header(head, "upgrade")).contains("websocket") {
+        st.conns[ci].ip = clip_for_log(client_ip(head, st.conns[ci].ip), 64)
+        st.conns[ci].host = header(head, "host")
+        log("[${st.conns[ci].ip}] connected")
+        st.conns[ci].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")
+        st.conns[ci].open = true
+        let greeting = "[\"AUTH\",\"${st.conns[ci].challenge}\"]"
+        st.conns[ci].send(greeting)
+        return
+    }
+    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\n"
+    let reply = if head.starts_with("OPTIONS ") {
+        "HTTP/1.1 204 No Content\r\n${cors}Connection: close\r\n\r\n"
+    } else if std.text.ascii_lower_str(header(head, "accept")).contains("application/nostr+json") {
+        let info = st.config.info
+        "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n${cors}Content-Length: ${info.len()}\r\nConnection: close\r\n\r\n$info"
+    } else {
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${INDEX_HTML.len()}\r\nConnection: close\r\n\r\n$INDEX_HTML"
+    }
+    st.conns[ci].tx.push_str(reply)
+    st.conns[ci].closing = true
+}
+
+/// Send a close frame with a status code and close once it is written.
+priv fn Conn.shut(mut c: Conn, status: [u8]) {
+    if c.closing { return }
+    encode_frame(mut c.tx, 8u8, status)
+    c.closing = true
+}
+
+priv fn State.handle_frame(mut st: State, ci: u64, f: Frame) needs { C, std.sys.Clock, std.sys.Stdio } {
+    if f.opcode == 8u8 {
+        let n = if f.payload.len() >= 2 { 2u64 } else { 0u64 }
+        st.conns[ci].shut(f.payload.view_of()[0u64..n])
+    } else if f.opcode == 9u8 {
+        encode_frame(mut st.conns[ci].tx, 10u8, f.payload.view_of())
+    } else if f.opcode <= 2u8 {
+        // A continuation needs a message to continue, and only then may one come.
+        if (f.opcode == 0u8) != st.conns[ci].fragmented || st.conns[ci].partial.len() + f.payload.len() > MAX_MESSAGE {
+            st.conns[ci].dead = true
+            return
+        }
+        st.conns[ci].partial.push_bytes(f.payload.view_of())
+        st.conns[ci].fragmented = !f.fin
+        if !f.fin { return }
+        let whole = std.mem.replace<std.bytes.Bytes>(mut st.conns[ci].partial, std.bytes.Bytes.new())
+        match (try std.bytes.to_str(whole.view_of())) {
+            .Ok(text) => st.handle_message(ci, text)
+            .Err(_) => st.conns[ci].shut([3u8, 239u8])
+        }
+    }
+}
+
+/// Handle everything complete in the connection's input. Reading stops while
+/// replies wait to be written, so a client cannot queue work without bound.
+pub fn State.process(mut st: State, ci: u64) needs { C, std.sys.Clock, std.sys.Stdio } {
+    if !st.conns[ci].open {
+        let rx = st.conns[ci].rx.view_of()
+        let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+        if end >= rx.len() {
+            if rx.len() >= MAX_HTTP_HEADER { st.conns[ci].dead = true }
+            return
+        }
+        let head = std.text.from_utf8_lossy(rx[0u64..end])
+        st.conns[ci].rx.consume(end + 4)
+        st.handle_http(ci, head)
+    }
+    let at = 0u64
+    st.conns[ci].stalled = false
+    while !st.conns[ci].closing && !st.conns[ci].dead {
+        if st.conns[ci].queued() > MAX_UNSENT {
+            st.conns[ci].stalled = true
+            break
+        }
+        let rx = st.conns[ci].rx.view_of()
+        match decode_frame(rx[at..rx.len()], MAX_MESSAGE) {
+            .Incomplete => break
+            .TooBig => st.conns[ci].shut([3u8, 241u8])
+            .Bad => st.conns[ci].shut([3u8, 234u8])
+            .Frame(f) => {
+                at += f.size
+                st.handle_frame(ci, f)
+            }
+        }
+    }
+    st.conns[ci].rx.consume(at)
+    if st.conns[ci].rx.len() == 0 { st.conns[ci].rx = std.bytes.Bytes.new() }
+}

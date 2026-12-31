@@ -1,0 +1,14 @@
+Package {
+    name: "relay"
+    version: "0.1.0"
+    src: "src"
+    entry: "relay.main"
+    toolchain: "0.0.28"
+    ffi: Ffi {
+        symbols: ["bn_*"]
+        linux: Link {
+            c_sources: ["native.c"]
+            libs: ["secp256k1", "pq"]
+        }
+    }
+}

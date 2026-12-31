@@ -1,0 +1,228 @@
+namespace relay
+
+// PostgreSQL event storage through libpq, over one connection: the relay is a
+// single event loop, so there is nothing to share it with.
+
+@derive(Copy, Eq)
+pub enum Saved {
+    Stored,
+    Duplicate,
+    /// A newer version of a replaceable event is stored.
+    HaveNewer,
+    /// The author deleted it (NIP-09).
+    Deleted,
+}
+
+/// A statement being built; parameters are queued in `native.c` as they are added.
+priv struct Query { sql: str, n: u64 = 0 }
+
+priv fn Query.param(mut q: Query, before: str, value: str, after: str) needs { C } {
+    C.db_param(std.bytes.of_str(value).view_of())
+    q.n += 1
+    q.sql.push("$before$$${q.n}$after")
+}
+
+priv fn Query.int(mut q: Query, before: str, value: i64, after: str) needs { C } { q.param(before, "$value", after) }
+
+priv fn Query.null(mut q: Query, before: str, after: str) needs { C } {
+    C.db_param_null()
+    q.n += 1
+    q.sql.push("$before$$${q.n}$after")
+}
+
+/// A PostgreSQL text[] literal.
+pub fn text_array(values: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..values.len() {
+        out.push_str(if i > 0 { ",\"" } else { "\"" })
+        out.push_str(values[i].replace("\\", "\\\\").replace("\"", "\\\""))
+        out.push_str("\"")
+    }
+    out.push_str("}")
+    std.bytes.to_str(out.view_of()) ?? "{}"
+}
+
+priv fn column(row: i64) -> str needs { C } {
+    let buf: Vec<u8> = Vec.filled<u8>(C.db_len(row).to_u64(), 0u8)
+    C.db_copy(row, mut buf)
+    std.text.from_utf8(buf) ?? ""
+}
+
+priv fn db_error() -> Reject needs { C } { Reject { message: "error: database error: ${column(-1i64).trim()}" } }
+
+/// Run a statement for its count of rows or of rows affected.
+priv fn exec(sql: str) -> i64 needs { C } fails { Reject } {
+    let n = C.db_exec(std.bytes.of_str(sql).view_of())
+    if n < 0i64 { fail db_error() }
+    n
+}
+
+/// Run a `SELECT count(*)`.
+priv fn count(sql: str) -> i64 needs { C } fails { Reject } {
+    let n = exec(sql)?
+    if n > 0i64 { std.num.parse_i64(column(0i64)) ?? 0i64 } else { 0i64 }
+}
+
+pub fn db_open(url: str) needs { C } fails { Reject } {
+    if C.db_open(std.bytes.of_str(url).view_of()) != 1i32 { fail db_error() }
+    let schema = [
+        "CREATE TABLE IF NOT EXISTS event (id text PRIMARY KEY, pubkey text NOT NULL, created_at bigint NOT NULL, kind integer NOT NULL, tagvalues text[] NOT NULL, d_tag text, expiration bigint, raw text NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS event_pubkey_idx ON event (pubkey)",
+        "CREATE INDEX IF NOT EXISTS event_created_at_idx ON event (created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS event_kind_idx ON event (kind)",
+        "CREATE INDEX IF NOT EXISTS event_replace_idx ON event (pubkey, kind, d_tag)",
+        "CREATE INDEX IF NOT EXISTS event_tagvalues_idx ON event USING gin (tagvalues)",
+        "CREATE INDEX IF NOT EXISTS event_expiration_idx ON event (expiration) WHERE expiration IS NOT NULL",
+    ]
+    for s in schema { let _ = exec(s)? }
+}
+
+/// Whether a stored NIP-09 request deletes the event: one from its author (or a
+/// recipient of a gift wrap) naming its id, or one from its author naming its
+/// address and not older than it.
+priv fn is_deleted(ev: Event) -> bool needs { C } fails { Reject } {
+    let deleters = if ev.kind == 1059i64 { ev.recipients() } else { [] }
+    deleters.push(ev.pubkey.clone())
+    let q = Query { sql: "SELECT count(*) FROM event WHERE kind = 5" }
+    q.param(" AND ((pubkey = ANY(", text_array(deleters), "::text[])")
+    q.param(" AND tagvalues && ", text_array(["e:${ev.id}"]), "::text[])")
+    if classify(ev.kind) is .Replaceable | .Addressable {
+        q.param(" OR (pubkey = ", ev.pubkey, "")
+        q.param(" AND tagvalues && ", text_array(["a:${ev.kind}:${ev.pubkey}:${ev.d_tag() ?? ""}"]), "::text[]")
+        q.int(" AND created_at >= ", ev.created_at, "::bigint)")
+    }
+    q.sql.push(")")
+    count(q.sql)? > 0i64
+}
+
+/// Add ` WHERE` conditions for the slot a replaceable event occupies.
+priv fn Query.slot(mut q: Query, pubkey: str, kind: i64, d: str) needs { C } {
+    q.param(" WHERE pubkey = ", pubkey, "")
+    q.int(" AND kind = ", kind, "::integer")
+    q.param(" AND coalesce(d_tag, '') = ", d, "")
+}
+
+/// NIP-09: remove the events a deletion request names, if its author published
+/// them. The recipient of a gift wrap may delete it too (NIP-59).
+priv fn apply_deletion(ev: Event) needs { C } fails { Reject } {
+    let ids: Vec<str> = []
+    for t in ev.tags {
+        if t.len() < 2 { continue }
+        if t[0] == "e" { ids.push(t[1].clone()) }
+        if t[0] != "a" { continue }
+        let parts = t[1].split(":")
+        if parts.len() < 3 || parts[1] != ev.pubkey { continue }
+        let kind = std.num.parse_i64(parts[0]) ?? -1i64
+        if !(classify(kind) is .Replaceable | .Addressable) || kind > 65_535i64 { continue }
+        let q = Query { sql: "DELETE FROM event" }
+        q.slot(ev.pubkey, kind, t[1][parts[0].len() + parts[1].len() + 2..t[1].len()])
+        q.int(" AND created_at <= ", ev.created_at, "::bigint")
+        let _ = exec(q.sql)?
+    }
+    if ids.len() == 0 { return }
+    let q = Query { sql: "DELETE FROM event WHERE kind <> 5" }
+    q.param(" AND id = ANY(", text_array(ids), "::text[])")
+    q.param(" AND (pubkey = ", ev.pubkey, "")
+    q.param(" OR (kind = 1059 AND tagvalues && ", text_array(["p:${ev.pubkey}"]), "::text[]))")
+    let _ = exec(q.sql)?
+}
+
+priv fn save_in_transaction(ev: Event, raw: str) -> Saved needs { C } fails { Reject } {
+    let q = Query { sql: "SELECT count(*) FROM event" }
+    q.param(" WHERE id = ", ev.id, "")
+    if count(q.sql)? > 0i64 { return .Duplicate }
+    if is_deleted(ev)? { return .Deleted }
+    if classify(ev.kind) is .Replaceable | .Addressable {
+        let d = ev.d_tag() ?? ""
+        let newer = Query { sql: "SELECT count(*) FROM event" }
+        newer.slot(ev.pubkey, ev.kind, d)
+        newer.int(" AND (created_at > ", ev.created_at, "::bigint")
+        newer.int(" OR (created_at = ", ev.created_at, "::bigint")
+        newer.param(" AND id < ", ev.id, "))")
+        if count(newer.sql)? > 0i64 { return .HaveNewer }
+        let old = Query { sql: "DELETE FROM event" }
+        old.slot(ev.pubkey, ev.kind, d)
+        let _ = exec(old.sql)?
+    }
+    let ins = Query { sql: "INSERT INTO event (id, pubkey, created_at, kind, tagvalues, d_tag, expiration, raw) VALUES (" }
+    ins.param("", ev.id, "")
+    ins.param(", ", ev.pubkey, "")
+    ins.int(", ", ev.created_at, "::bigint")
+    ins.int(", ", ev.kind, "::integer")
+    ins.param(", ", text_array(ev.indexed_tags()), "::text[]")
+    if ev.d_tag() is .Some(d) { ins.param(", ", d, "") } else { ins.null(", ", "") }
+    if ev.expiration() is .Some(t) { ins.int(", ", t, "::bigint") } else { ins.null(", ", "::bigint") }
+    ins.param(", ", raw, ")")
+    let _ = exec(ins.sql)?
+    if ev.kind == 5i64 { apply_deletion(ev)? }
+    .Stored
+}
+
+/// Store an event, with replaceable/addressable semantics and NIP-09.
+/// Ephemeral events are not passed here.
+pub fn db_save(ev: Event, raw: str) -> Saved needs { C } fails { Reject } {
+    let _ = exec("BEGIN")?
+    match (try save_in_transaction(ev, raw)) {
+        .Ok(result) => {
+            let _ = exec("COMMIT")?
+            result
+        }
+        .Err(e) => {
+            let _ = try exec("ROLLBACK")
+            fail e
+        }
+    }
+}
+
+/// Add the condition for one filter. Gift wraps to anyone but the `authed`
+/// pubkeys are left out here, so they take no limit slots and are not counted.
+priv fn Query.filter(mut q: Query, f: Filter, now: i64, authed: Vec<str>) needs { C } {
+    q.int("(expiration IS NULL OR expiration > ", now, "::bigint)")
+    if f.may_match_gift_wrap() {
+        if authed.len() == 0 {
+            q.sql.push(" AND kind NOT IN (1059, 21059)")
+        } else {
+            let mine: Vec<str> = []
+            for pk in authed { mine.push("p:$pk") }
+            q.param(" AND (kind NOT IN (1059, 21059) OR tagvalues && ", text_array(mine), "::text[])")
+        }
+    }
+    if f.ids is .Some(ids) { q.param(" AND id = ANY(", text_array(ids), "::text[])") }
+    if f.authors is .Some(authors) { q.param(" AND pubkey = ANY(", text_array(authors), "::text[])") }
+    if f.kinds is .Some(kinds) {
+        let list: Vec<str> = []
+        for k in kinds { list.push("$k") }
+        q.param(" AND kind = ANY(", "{${std.text.join(list, ",")}}", "::integer[])")
+    }
+    if f.since is .Some(t) { q.int(" AND created_at >= ", t, "::bigint") }
+    if f.until is .Some(t) { q.int(" AND created_at <= ", t, "::bigint") }
+    for tf in f.tags {
+        let list: Vec<str> = []
+        for v in tf.values { list.push("${tf.name}:$v") }
+        q.param(" AND tagvalues && ", text_array(list), "::text[]")
+    }
+}
+
+/// Stored events matching the filter as JSON, newest first.
+pub fn db_query(f: Filter, now: i64, limit: i64, authed: Vec<str>) -> Vec<str> needs { C } fails { Reject } {
+    let q = Query { sql: "SELECT raw FROM event WHERE " }
+    q.filter(f, now, authed)
+    q.int(" ORDER BY created_at DESC, id ASC LIMIT ", limit, "::bigint")
+    let n = exec(q.sql)?
+    let out: Vec<str> = Vec.with_capacity<str>(n.to_u64())
+    for i in 0..n.to_u64() { out.push(column(i.to_i64())) }
+    C.db_clear()
+    out
+}
+
+/// NIP-45: the number of stored events matching any of the filters.
+pub fn db_count(filters: Vec<Filter>, now: i64, authed: Vec<str>) -> i64 needs { C } fails { Reject } {
+    let q = Query { sql: "SELECT count(*) FROM event WHERE " }
+    for i in 0..filters.len() {
+        q.sql.push(if i > 0 { " OR (" } else { "(" })
+        q.filter(filters[i], now, authed)
+        q.sql.push(")")
+    }
+    count(q.sql)?
+}
