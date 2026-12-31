@@ -53,6 +53,16 @@ pub fn Config.from_env() -> Config needs { std.sys.Env, std.sys.Fs } {
         let v = env_or("RELAY_${std.text.ascii_upper_str(name)}", "")
         if v.len() > 0 { info.push(",\"$name\":${quoted(v)}") }
     }
+    info.push(",\"relay_countries\":[")
+    let sep = ""
+    for part in env_or("RELAY_COUNTRIES", "JP").split(",") {
+        let country = std.text.trim(part)
+        if country.len() > 0 {
+            info.push("$sep${quoted(country)}")
+            sep = ","
+        }
+    }
+    info.push("]")
     info.push(",\"software\":\"https://github.com/mattn/blood-nostr-relay\",\"version\":\"$VERSION\"")
     info.push(",\"supported_nips\":[1,9,11,17,40,42,45,59,70]")
     info.push(",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subscriptions\":$MAX_SUBSCRIPTIONS")
