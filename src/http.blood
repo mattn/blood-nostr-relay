@@ -67,6 +67,12 @@ pub fn header(head: str, name: str) -> str {
     ""
 }
 
+/// The path a request line asks for, without its query.
+pub fn request_path(head: str) -> str {
+    let words = head.split("\r\n")[0].split(" ")
+    if words.len() < 2 { "" } else { words[1].split("?")[0].clone() }
+}
+
 /// The client's address behind proxies: CF-Connecting-IP, else the first entry
 /// of X-Forwarded-For, else X-Real-IP, else the socket peer.
 pub fn client_ip(head: str, peer: str) -> str {

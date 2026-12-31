@@ -172,3 +172,17 @@ test "PostgreSQL array literals" {
     assert text_array([]) == "{}"
     assert text_array(["a", "b\"c\\d,}"]) == "{\"a\",\"b\\\"c\\\\d,}\"}"
 }
+
+test "web page" {
+    // Bytes that are not UTF-8 have to come through unchanged.
+    let assets: Vec<Asset> = [Asset { path: "/logo.png", content_type: "image/png", body: [0x89u8, 0x50u8, 0u8, 0xffu8] }]
+    let tx = std.bytes.Bytes.new()
+    web_page(mut tx, assets, "/logo.png")
+    let want = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+    want.push_bytes([0x89u8, 0x50u8, 0u8, 0xffu8])
+    assert tx == want
+    let missing = std.bytes.Bytes.new()
+    web_page(mut missing, assets, "/../etc/passwd")
+    assert std.text.from_utf8_lossy(missing.view_of()).starts_with("HTTP/1.1 404 ")
+    assert request_path("GET /logo.png?v=1 HTTP/1.1\r\nHost: x") == "/logo.png" && request_path("GET") == ""
+}

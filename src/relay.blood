@@ -235,6 +235,18 @@ pub fn State.handle_message(mut st: State, ci: u64, text: str) needs { C, std.sy
 
 // ---- HTTP and WebSocket ----
 
+/// Queue the response for a file of the web page.
+pub fn web_page(mut tx: std.bytes.Bytes, assets: Vec<Asset>, path: str) {
+    for a in assets {
+        if a.path == path {
+            tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: ${a.content_type}\r\nContent-Length: ${a.body.len()}\r\nConnection: close\r\n\r\n")
+            tx.push_bytes(a.body)
+            return
+        }
+    }
+    tx.push_str("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+}
+
 /// Answer a complete request head.
 priv fn State.handle_http(mut st: State, ci: u64, head: str) needs { std.sys.Stdio } {
     let key = header(head, "sec-websocket-key")
@@ -255,7 +267,8 @@ priv fn State.handle_http(mut st: State, ci: u64, head: str) needs { std.sys.Std
         let info = st.config.info
         "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\n${cors}Content-Length: ${info.len()}\r\nConnection: close\r\n\r\n$info"
     } else {
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${INDEX_HTML.len()}\r\nConnection: close\r\n\r\n$INDEX_HTML"
+        web_page(mut st.conns[ci].tx, st.config.assets, request_path(head))
+        ""
     }
     st.conns[ci].tx.push_str(reply)
     st.conns[ci].closing = true
